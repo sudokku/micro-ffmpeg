@@ -18,13 +18,22 @@ export async function getFFmpeg(): Promise<FFmpeg> {
     ffmpegInstance = ff
     return ff
   })()
+  // A failed download must not block the next try
+  ffmpegLoadPromise.catch(resetFFmpegInstance)
 
   return ffmpegLoadPromise
 }
 
-export function resetFFmpegInstance(): void {
+function resetFFmpegInstance(): void {
   ffmpegInstance = null
   ffmpegLoadPromise = null
+}
+
+/** Stops whatever runs; the next getFFmpeg() starts a new engine. */
+export function terminateFFmpeg(): void {
+  const loading = ffmpegLoadPromise
+  resetFFmpegInstance()
+  loading?.then((ff) => ff.terminate()).catch(() => undefined)
 }
 
 // Serialization queue — @ffmpeg/ffmpeg's #send() posts messages to its

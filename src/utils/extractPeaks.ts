@@ -1,4 +1,4 @@
-export const BARS_PER_SECOND = 10
+export const BARS_PER_SECOND = 40
 
 export interface WaveformBar {
   min: number // most-negative sample in block (range [-1, 0])

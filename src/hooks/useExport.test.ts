@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { triggerDownload } from './useExport'
-import { FORMAT_MAP, buildAfFilter } from '../utils/buildFilterGraph'
+import { AUDIO_CODEC, FORMAT_MAP, buildAfFilter, buildMixFilter } from '../utils/buildFilterGraph'
 
 beforeEach(() => {
   // Reset mock between tests
@@ -57,9 +57,9 @@ describe('FORMAT_MAP entries', () => {
     expect(FORMAT_MAP.mp4.codec).toBe('libx264')
   })
 
-  it('webm has ext="webm" and codec="libvpx-vp9"', () => {
+  it('webm has ext="webm" and codec="libvpx"', () => {
     expect(FORMAT_MAP.webm.ext).toBe('webm')
-    expect(FORMAT_MAP.webm.codec).toBe('libvpx-vp9')
+    expect(FORMAT_MAP.webm.codec).toBe('libvpx')
   })
 
   it('gif has ext="gif" and codec=null', () => {
@@ -103,5 +103,22 @@ describe('buildAfFilter integration for useExport', () => {
   })
   it('speed=4 + volume=1.0 returns chained atempo only', () => {
     expect(buildAfFilter(4, 1.0)).toBe('atempo=2.0,atempo=2.0')
+  })
+})
+
+describe('buildMixFilter', () => {
+  it('places one sound at its moment, without a mixer', () => {
+    expect(buildMixFilter([{ file: 'a.flac', start: 1.5 }])).toBe('[1:a]adelay=1500:all=1[a0];[a0]anull,apad[mix]')
+  })
+  it('mixes several sounds at their own volume', () => {
+    const graph = buildMixFilter([
+      { file: 'a.flac', start: 0 },
+      { file: 'b.flac', start: 2 },
+    ])
+    expect(graph).toContain('[2:a]adelay=2000:all=1[a1]')
+    expect(graph).toContain('[a0][a1]amix=inputs=2:duration=longest:normalize=0')
+  })
+  it('WebM gets a codec it can hold (AAC is not one)', () => {
+    expect(AUDIO_CODEC.webm).not.toContain('aac')
   })
 })

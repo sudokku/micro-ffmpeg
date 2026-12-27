@@ -1,8 +1,9 @@
 import type { ClipSettings, Clip } from '../store/types'
 
+// WebM is VP8: the VP9 encoder in @ffmpeg/core 0.12.10 stops with "memory access out of bounds"
 export const FORMAT_MAP = {
   mp4:  { ext: 'mp4',  mime: 'video/mp4',       codec: 'libx264',    args: ['-preset', 'ultrafast', '-crf', '23'] },
-  webm: { ext: 'webm', mime: 'video/webm',       codec: 'libvpx-vp9', args: ['-deadline', 'realtime', '-cpu-used', '8'] },
+  webm: { ext: 'webm', mime: 'video/webm',       codec: 'libvpx',     args: ['-deadline', 'realtime', '-cpu-used', '8', '-crf', '12', '-b:v', '6M'] },
   mov:  { ext: 'mov',  mime: 'video/quicktime',  codec: 'libx264',    args: ['-preset', 'ultrafast', '-crf', '23'] },
   gif:  { ext: 'gif',  mime: 'image/gif',         codec: null,         args: [] },
 } as const
@@ -19,7 +20,7 @@ export function buildOutputFilename(format: ExportFormat): string {
  * Filter order: setpts -> rotation (transpose) -> flip (hflip/vflip) -> scale (resize) -> crop -> boxblur -> hue -> eq
  * Returns empty string if no filters apply.
  */
-export function buildVfFilter(settings: ClipSettings | undefined, _clip: Clip): string {
+export function buildVfFilter(settings: ClipSettings | undefined, _clip?: Clip): string {
   if (settings === undefined) return ''
 
   const filters: string[] = []
@@ -92,4 +93,28 @@ export function buildAfFilter(speed: ClipSettings['speed'], volume: number): str
     parts.push(`volume=${volume}`)
   }
   return parts.join(',')
+}
+
+/** One sound of the film: a file already cut, filtered and normalised, and its place on the timeline. */
+export interface AudioPart {
+  file: string
+  start: number
+}
+
+/** Audio codec that each container accepts; GIF has no sound. */
+export const AUDIO_CODEC: Record<Exclude<ExportFormat, 'gif'>, string[]> = {
+  mp4: ['-c:a', 'aac', '-b:a', '160k'],
+  mov: ['-c:a', 'aac', '-b:a', '160k'],
+  webm: ['-c:a', 'libvorbis', '-q:a', '5'],
+}
+
+/** -filter_complex that puts every sound at its moment and mixes them at their own volume. Input 0 is the picture. */
+export function buildMixFilter(parts: AudioPart[]): string {
+  const placed = parts.map((p, i) => `[${i + 1}:a]adelay=${Math.round(p.start * 1000)}:all=1[a${i}]`)
+  const labels = parts.map((_, i) => `[a${i}]`).join('')
+  const mix =
+    parts.length > 1
+      ? `${labels}amix=inputs=${parts.length}:duration=longest:normalize=0,alimiter=limit=0.97:level=disabled`
+      : `${labels}anull`
+  return [...placed, `${mix},apad[mix]`].join(';')
 }

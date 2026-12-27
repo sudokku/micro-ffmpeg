@@ -3,6 +3,7 @@ import { describe, it, expect, beforeEach } from 'vitest'
 import { render, screen } from '@testing-library/react'
 import { ClipSettingsPanel } from './ClipSettingsPanel'
 import { useStore } from '../store'
+import { T } from '../texts'
 
 beforeEach(() => {
   useStore.setState({
@@ -33,23 +34,23 @@ beforeEach(() => {
 describe('ClipSettingsPanel', () => {
   it('renders hint text when no clip is selected', () => {
     render(<ClipSettingsPanel />)
-    expect(screen.getByText('Select a clip to edit its settings')).toBeInTheDocument()
+    expect(screen.getByText(T.inspectorEmpty)).toBeInTheDocument()
   })
 
   it('renders filter sliders when clip is selected', () => {
     useStore.setState({ ui: { selectedClipId: 'c1', activeTool: 'select', playheadTime: 0, isPlaying: false, pixelsPerSecond: 100, selectedClipIds: [] } })
     render(<ClipSettingsPanel />)
-    expect(screen.getByText('Blur')).toBeInTheDocument()
-    expect(screen.getByText('Brightness')).toBeInTheDocument()
-    expect(screen.getByText('Contrast')).toBeInTheDocument()
-    expect(screen.getByText('Saturation')).toBeInTheDocument()
+    expect(screen.getByText(T.blur)).toBeInTheDocument()
+    expect(screen.getByText(T.brightness)).toBeInTheDocument()
+    expect(screen.getByText(T.contrast)).toBeInTheDocument()
+    expect(screen.getByText(T.saturation)).toBeInTheDocument()
   })
 
   it('renders crop section when clip is selected', () => {
     useStore.setState({ ui: { selectedClipId: 'c1', activeTool: 'select', playheadTime: 0, isPlaying: false, pixelsPerSecond: 100, selectedClipIds: [] } })
     render(<ClipSettingsPanel />)
     // Crop section label
-    expect(screen.getByText('Crop')).toBeInTheDocument()
+    expect(screen.getByText(T.crop)).toBeInTheDocument()
     // Crop field labels
     const xLabels = screen.getAllByText('X')
     expect(xLabels.length).toBeGreaterThan(0)
@@ -61,8 +62,8 @@ describe('ClipSettingsPanel', () => {
     useStore.setState({ ui: { selectedClipId: 'c1', activeTool: 'select', playheadTime: 0, isPlaying: false, pixelsPerSecond: 100, selectedClipIds: [] } })
     render(<ClipSettingsPanel />)
     // Resize section label
-    expect(screen.getByText('Resize')).toBeInTheDocument()
+    expect(screen.getByText(T.resize)).toBeInTheDocument()
     // Lock button present (aria-label)
-    expect(screen.getByLabelText('Lock aspect ratio')).toBeInTheDocument()
+    expect(screen.getByLabelText(T.lockRatio)).toBeInTheDocument()
   })
 })

@@ -15,10 +15,10 @@ function mockAudioBuffer(samples: number[], sampleRate = 22050): AudioBuffer {
 
 describe('extractPeaks', () => {
   it('returns WaveformBar array sized by duration * BARS_PER_SECOND', () => {
-    // 22050 samples at 22050 Hz = 1 second → 10 bars
+    // 22050 samples at 22050 Hz = 1 second → BARS_PER_SECOND bars
     const samples = new Array(22050).fill(0).map((_, i) => Math.sin(i * 0.01) * 0.5)
     const result = extractPeaks(mockAudioBuffer(samples))
-    expect(result).toHaveLength(BARS_PER_SECOND) // 10
+    expect(result).toHaveLength(BARS_PER_SECOND)
   })
 
   it('each bar has min <= 0, max >= 0, rms >= 0', () => {

@@ -9,7 +9,7 @@ const mockChannelData = new Float32Array(1000)
 for (let i = 0; i < 1000; i++) mockChannelData[i] = Math.sin(i * 0.1) * 0.8
 
 vi.stubGlobal('OfflineAudioContext', class MockOfflineAudioContext {
-  decodeAudioData(_buffer: ArrayBuffer): Promise<AudioBuffer> {
+  decodeAudioData(): Promise<AudioBuffer> {
     return Promise.resolve({
       getChannelData: () => mockChannelData,
       numberOfChannels: 1,
@@ -130,7 +130,7 @@ describe('useWaveformExtractor', () => {
 
     // Restore original mock
     vi.stubGlobal('OfflineAudioContext', class MockOfflineAudioContext {
-      decodeAudioData(_buffer: ArrayBuffer): Promise<AudioBuffer> {
+      decodeAudioData(): Promise<AudioBuffer> {
         return Promise.resolve({
           getChannelData: () => mockChannelData,
           numberOfChannels: 1,
@@ -151,7 +151,7 @@ describe('useWaveformExtractor', () => {
     let callCount = 0
 
     vi.stubGlobal('OfflineAudioContext', class SlowOfflineAudioContext {
-      decodeAudioData(_buffer: ArrayBuffer): Promise<AudioBuffer> {
+      decodeAudioData(): Promise<AudioBuffer> {
         callCount++
         return new Promise((resolve) => {
           resolveFirst = () => resolve({
@@ -185,7 +185,7 @@ describe('useWaveformExtractor', () => {
 
     // Restore
     vi.stubGlobal('OfflineAudioContext', class MockOfflineAudioContext {
-      decodeAudioData(_buffer: ArrayBuffer): Promise<AudioBuffer> {
+      decodeAudioData(): Promise<AudioBuffer> {
         return Promise.resolve({
           getChannelData: () => mockChannelData,
           numberOfChannels: 1,

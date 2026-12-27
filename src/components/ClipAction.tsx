@@ -1,21 +1,18 @@
 import { useRef, useEffect } from 'react'
 import type { Clip, WaveformBar } from '../store/types'
 import { useStore } from '../store'
+import { formatClock } from '../utils/formatTime'
+import { ROW_HEIGHT } from '../utils/deriveEditorData'
 
-function formatDuration(seconds: number): string {
-  const mins = Math.floor(seconds / 60)
-  const secs = Math.floor(seconds % 60)
-  return `${mins}:${secs.toString().padStart(2, '0')}`
-}
+const NAME_HEIGHT = 20
+const ROW_GAP = 5
+const FILM_HEIGHT = ROW_HEIGHT.video - 2 * ROW_GAP - NAME_HEIGHT
 
-// Maps linear amplitude [0,1] to display height [0,1] using a log scale.
-// -60 dB floor: quiet signals stay visible; loud signals don't blow out.
-const FLOOR_DB = -60
-function ampToHeight(amp: number): number {
-  if (amp < 1e-6) return 0
-  const db = 20 * Math.log10(amp)
-  return Math.max(0, (db - FLOOR_DB) / -FLOOR_DB)
-}
+// Quiet passages stay visible, loud ones keep their shape
+const ampToHeight = (amp: number) => Math.min(1, amp ** 0.7)
+
+const BAR = 2
+const BAR_GAP = 1
 
 function WaveformCanvas({
   bars,
@@ -35,11 +32,8 @@ function WaveformCanvas({
     if (!canvas) return
 
     function draw() {
-      const canvas = canvasRef.current
-      if (!canvas) return
-      const ctx = canvas.getContext('2d')
-      if (!ctx) return
-
+      const ctx = canvas?.getContext('2d')
+      if (!canvas || !ctx) return
       const dpr = window.devicePixelRatio || 1
       const w = canvas.offsetWidth
       const h = canvas.offsetHeight
@@ -50,45 +44,31 @@ function WaveformCanvas({
       ctx.scale(dpr, dpr)
       ctx.clearRect(0, 0, w, h)
 
-      // Slice to the visible trim window (10 bars/sec stored)
-      const startIdx = Math.floor((trimStart / sourceDuration) * bars.length)
-      const endIdx = Math.ceil((trimEnd / sourceDuration) * bars.length)
-      const visible = bars.slice(startIdx, endIdx)
-      if (visible.length === 0) return
-
+      // Slice to the visible trim window, then share it between bars of fixed width
+      const from = (trimStart / sourceDuration) * bars.length
+      const to = (trimEnd / sourceDuration) * bars.length
+      const count = Math.floor(w / (BAR + BAR_GAP))
       const cy = h / 2
-      const n = visible.length
+      const color = getComputedStyle(canvas).color
 
-      // Distribute bars proportionally across the full canvas width so they
-      // always reach the right edge — independent of the exact bar count.
-      // This handles the case where audioBuffer.duration (used to build bars)
-      // is slightly shorter than sourceDuration (from the media element).
-      const getSlot = (i: number) => {
-        const x0 = Math.round((i / n) * w)
-        const x1 = Math.round(((i + 1) / n) * w)
-        const bw = Math.max(1, x1 - x0 - (x1 - x0 > 1 ? 1 : 0)) // 1px gap when wide enough
-        return { x: x0, bw }
-      }
-
-      // Outer layer: min/max envelope (faint — shows peak transients)
-      ctx.fillStyle = 'rgba(255,255,255,0.3)'
-      for (let i = 0; i < n; i++) {
-        const { x, bw } = getSlot(i)
-        const { min, max } = visible[i]
-        const topH = ampToHeight(max) * cy
-        const botH = ampToHeight(Math.abs(min)) * cy
-        const totalH = Math.max(1, Math.round(topH + botH))
-        ctx.fillRect(x, Math.round(cy - topH), bw, totalH)
-      }
-
-      // Inner layer: RMS fill (bright — shows perceived loudness)
-      ctx.fillStyle = 'rgba(255,255,255,0.75)'
-      for (let i = 0; i < n; i++) {
-        const rmsH = ampToHeight(visible[i].rms) * cy
-        if (rmsH < 0.5) continue
-        const { x, bw } = getSlot(i)
-        const h2 = Math.max(1, Math.round(rmsH * 2))
-        ctx.fillRect(x, Math.round(cy - rmsH), bw, h2)
+      for (let i = 0; i < count; i++) {
+        const a = Math.floor(from + ((to - from) * i) / count)
+        const b = Math.max(a + 1, Math.floor(from + ((to - from) * (i + 1)) / count))
+        let peak = 0
+        let rms = 0
+        for (let j = a; j < b && j < bars.length; j++) {
+          peak = Math.max(peak, bars[j].max, -bars[j].min)
+          rms = Math.max(rms, bars[j].rms)
+        }
+        const x = i * (BAR + BAR_GAP)
+        ctx.fillStyle = color
+        // Outer: peaks, faint. Inner: loudness, full
+        ctx.globalAlpha = 0.4
+        const peakH = Math.max(0.5, ampToHeight(peak) * cy)
+        ctx.fillRect(x, cy - peakH, BAR, peakH * 2)
+        ctx.globalAlpha = 1
+        const rmsH = Math.max(0.5, ampToHeight(rms) * cy)
+        ctx.fillRect(x, cy - rmsH, BAR, rmsH * 2)
       }
     }
 
@@ -98,11 +78,31 @@ function WaveformCanvas({
     return () => ro.disconnect()
   }, [bars, trimStart, trimEnd, sourceDuration])
 
+  return <canvas ref={canvasRef} className="pointer-events-none absolute inset-0 h-full w-full text-sound-wave" />
+}
+
+/** Frames side by side in their own proportions, each the closest one to its moment in the file. */
+function Filmstrip({ clip, trimStart, trimEnd, width }: { clip: Clip; trimStart: number; trimEnd: number; width: number }) {
+  const { thumbnailUrls: urls, sourceDuration, sourceWidth, sourceHeight } = clip
+  const tile = Math.max(24, Math.round((FILM_HEIGHT * (sourceWidth || 16)) / (sourceHeight || 9)))
+  const count = Math.min(200, Math.max(1, Math.ceil(width / tile)))
   return (
-    <canvas
-      ref={canvasRef}
-      className="absolute inset-0 w-full h-full pointer-events-none"
-    />
+    <div className="flex h-full">
+      {Array.from({ length: count }, (_, i) => {
+        const moment = trimStart + Math.min(1, ((i + 0.5) * tile) / width) * (trimEnd - trimStart)
+        const nearest = Math.min(urls.length - 1, Math.max(0, Math.floor((moment / sourceDuration) * urls.length)))
+        return (
+          <img
+            key={i}
+            src={urls[nearest]}
+            alt=""
+            draggable={false}
+            className="h-full flex-none border-r border-black/25 object-cover"
+            style={{ width: tile }}
+          />
+        )
+      })}
+    </div>
   )
 }
 
@@ -110,62 +110,67 @@ interface ClipActionProps {
   clip: Clip
   isSelected: boolean
   cursorClass: string
+  /** Where the clip is right now, while it is being dragged or trimmed. */
+  view?: { start: number; end: number }
 }
 
-export function ClipAction({ clip, isSelected, cursorClass }: ClipActionProps) {
-  const thumbnail = clip.thumbnailUrls[0] ?? null
+export function ClipAction({ clip, isSelected, cursorClass, view }: ClipActionProps) {
   const isVideoClip = clip.trackId === 'video'
-  // Read trim positions directly from store so waveform updates immediately after resize,
-  // independent of when the timeline library re-invokes getActionRender.
-  const trimStart = useStore((s) => s.clips[clip.id]?.trimStart ?? 0)
-  const trimEnd = useStore((s) => s.clips[clip.id]?.trimEnd ?? clip.sourceDuration)
+  const pixelsPerSecond = useStore((s) => s.ui.pixelsPerSecond)
+  const speed = useStore((s) => s.clipSettings[clip.id]?.speed ?? 1)
+
+  const start = view?.start ?? clip.startTime
+  const end = view?.end ?? clip.endTime
+  // A new length means trimming; the same length means the clip only changed place
+  const isTrimming = Math.abs(end - start - (clip.endTime - clip.startTime)) > 0.001
+  const trimStart = isTrimming ? Math.max(0, clip.trimStart + (start - clip.startTime) * speed) : clip.trimStart
+  const trimEnd = isTrimming ? Math.min(clip.sourceDuration, clip.trimEnd + (end - clip.endTime) * speed) : clip.trimEnd
 
   return (
     <div
-      className={`relative h-full w-full overflow-hidden flex items-center ${cursorClass} ${
-        isSelected ? 'outline outline-2 outline-offset-[-2px] outline-white' : ''
+      className={`absolute inset-x-px overflow-hidden rounded-lg ${cursorClass} ${
+        isVideoClip ? 'bg-[#34343a]' : 'bg-sound'
       }`}
-      style={{ backgroundColor: clip.color + 'D9' }}
+      style={{ top: ROW_GAP, bottom: ROW_GAP }}
     >
-      {/* Thumbnail (video only) */}
-      {isVideoClip && (
-        <div className="h-full w-10 flex-shrink-0 overflow-hidden">
-          {thumbnail ? (
-            <img
-              src={thumbnail}
-              className="h-full w-full object-cover"
-              draggable={false}
-              alt=""
-            />
-          ) : (
-            /* shimmer while extracting */
-            <div
-              className="h-full w-full animate-pulse"
-              style={{ backgroundColor: clip.color + '80' }}
-            />
-          )}
-        </div>
-      )}
-
-      {/* Waveform (audio only) */}
-      {!isVideoClip && clip.waveformPeaks && (
-        <WaveformCanvas
-          bars={clip.waveformPeaks}
-          trimStart={trimStart}
-          trimEnd={trimEnd}
-          sourceDuration={clip.sourceDuration}
-        />
-      )}
-
-      {/* Label + duration */}
-      <div className="flex-1 min-w-0 px-1.5 select-none">
-        <div className="truncate text-xs font-semibold text-white/90 leading-tight">
-          {clip.sourceFile.name}
-        </div>
-        <div className="text-xs text-white/60 leading-tight tabular-nums">
-          {formatDuration(clip.sourceDuration)}
-        </div>
+      <div
+        className="flex items-center gap-1.5 overflow-hidden px-4 text-xs whitespace-nowrap select-none"
+        style={{ height: NAME_HEIGHT }}
+      >
+        <span className="size-2 flex-none rounded-full" style={{ backgroundColor: clip.color }} />
+        <span className="truncate font-semibold">{clip.sourceFile.name}</span>
+        <span className="text-white/75 tabular-nums">{formatClock(end - start)}</span>
       </div>
+
+      <div className="absolute inset-x-0 bottom-0 overflow-hidden" style={{ top: NAME_HEIGHT }}>
+        {isVideoClip &&
+          (clip.thumbnailUrls.length > 0 ? (
+            <Filmstrip clip={clip} trimStart={trimStart} trimEnd={trimEnd} width={(end - start) * pixelsPerSecond} />
+          ) : (
+            <div className="h-full w-full animate-pulse bg-white/8" />
+          ))}
+        {!isVideoClip && clip.waveformPeaks && (
+          <div className="absolute inset-x-0 top-0 bottom-1">
+            <WaveformCanvas
+              bars={clip.waveformPeaks}
+              trimStart={trimStart}
+              trimEnd={trimEnd}
+              sourceDuration={clip.sourceDuration}
+            />
+          </div>
+        )}
+      </div>
+
+      {/* Drawn over the picture, with the two handles for trimming */}
+      {isSelected && (
+        <div className="pointer-events-none absolute inset-0 rounded-lg border-2 border-white">
+          {['left-0 rounded-l-md', 'right-0 rounded-r-md'].map((side) => (
+            <span key={side} className={`absolute inset-y-0 flex w-2.5 items-center justify-center bg-white ${side}`}>
+              <span className="h-4 w-0.5 rounded-full bg-black/60" />
+            </span>
+          ))}
+        </div>
+      )}
     </div>
   )
 }

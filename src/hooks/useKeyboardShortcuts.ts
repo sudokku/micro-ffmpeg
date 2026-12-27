@@ -1,5 +1,6 @@
 import { useEffect } from 'react'
 import { useStore } from '../store'
+import { splitAtPlayhead, stepPlayhead, togglePlay } from '../utils/transport'
 
 export function useKeyboardShortcuts() {
   const selectedClipId = useStore((s) => s.ui.selectedClipId)
@@ -10,8 +11,11 @@ export function useKeyboardShortcuts() {
       if (useStore.getState().export.status === 'rendering') return
 
       // Skip if user is typing in an input/textarea
-      const tag = (e.target as HTMLElement)?.tagName
+      const target = e.target as HTMLElement | null
+      const tag = target?.tagName
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
+      // Space on a focused button presses that button
+      if (e.key === ' ' && tag === 'BUTTON') return
 
       const isMac = navigator.platform.includes('Mac')
       const ctrlOrCmd = isMac ? e.metaKey : e.ctrlKey
@@ -24,6 +28,20 @@ export function useKeyboardShortcuts() {
         }
         if (e.key === 'b' || e.key === 'B') {
           useStore.getState().setActiveTool('blade')
+          return
+        }
+        if (e.key === 's' || e.key === 'S') {
+          splitAtPlayhead()
+          return
+        }
+        if (e.key === ' ') {
+          e.preventDefault()
+          togglePlay()
+          return
+        }
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+          e.preventDefault()
+          stepPlayhead(e.key === 'ArrowRight' ? 1 : -1)
           return
         }
       }

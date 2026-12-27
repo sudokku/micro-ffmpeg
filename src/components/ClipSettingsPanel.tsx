@@ -1,6 +1,44 @@
 import { useState } from 'react'
-import { Lock, Unlock } from 'lucide-react'
-import { useStore } from '../store'
+import { AudioLines, Lock, RotateCcw, SlidersHorizontal, Unlock } from 'lucide-react'
+import { useStore, withoutHistory } from '../store'
+import type { ClipSettings } from '../store/types'
+import { T } from '../texts'
+import { formatClock } from '../utils/formatTime'
+import { pictureBox } from '../utils/previewGeometry'
+import { ICON } from './buttons'
+import { NumberField, SliderField } from './fields'
+
+type SliderKey = 'blur' | 'brightness' | 'contrast' | 'saturation' | 'volume'
+
+const percent = (v: number) => `${Math.round(v * 100)}%`
+const signed = (v: number) => `${v > 0 ? '+' : ''}${Math.round(v * 100)}%`
+
+const SLIDERS: Record<
+  SliderKey,
+  { label: string; min: number; max: number; step: number; start: number; format: (v: number) => string }
+> = {
+  brightness: { label: T.brightness, min: -1, max: 1, step: 0.05, start: 0, format: signed },
+  contrast: { label: T.contrast, min: 0, max: 2, step: 0.05, start: 1, format: percent },
+  saturation: { label: T.saturation, min: 0, max: 3, step: 0.05, start: 1, format: percent },
+  blur: { label: T.blur, min: 0, max: 10, step: 1, start: 0, format: String },
+  volume: { label: T.volume, min: 0, max: 2, step: 0.05, start: 1, format: percent },
+}
+
+const ORIGINAL: Partial<ClipSettings> = {
+  blur: 0,
+  brightness: 0,
+  contrast: 1,
+  saturation: 1,
+  volume: 1,
+  crop: null,
+  resize: null,
+}
+
+const PANEL = 'h-full border-line bg-panel max-md:border-t md:border-l'
+
+function Heading({ children }: { children: string }) {
+  return <h3 className="px-4 pt-3.5 pb-0.5 text-sm font-semibold">{children}</h3>
+}
 
 export function ClipSettingsPanel() {
   const selectedClipId = useStore((s) => s.ui.selectedClipId)
@@ -8,288 +46,129 @@ export function ClipSettingsPanel() {
   const settings = useStore((s) => (selectedClipId ? s.clipSettings[selectedClipId] : undefined))
   const updateClipSettings = useStore((s) => s.updateClipSettings)
 
-  // Local drag state for sliders (commit-on-release pattern)
-  const [localBlur, setLocalBlur] = useState<number | null>(null)
-  const [localBrightness, setLocalBrightness] = useState<number | null>(null)
-  const [localContrast, setLocalContrast] = useState<number | null>(null)
-  const [localSaturation, setLocalSaturation] = useState<number | null>(null)
-
   // Aspect ratio lock state (on by default)
   const [aspectLocked, setAspectLocked] = useState<boolean>(true)
 
-  if (!selectedClipId || !clip) {
+  if (!clip) {
     return (
-      <div className="flex-none w-60 bg-zinc-900 border-l border-zinc-800 flex items-center justify-center p-4">
-        <p className="text-zinc-500 text-sm text-center">Select a clip to edit its settings</p>
-      </div>
+      <aside aria-label={T.inspector} className={`${PANEL} flex flex-col items-center justify-center gap-3 p-6`}>
+        <SlidersHorizontal size={24} className="text-faint" />
+        <p className="max-w-44 text-center text-sm text-balance text-mute">{T.inspectorEmpty}</p>
+      </aside>
     )
   }
 
-  // Narrowed references (TypeScript can't narrow selectedClipId/clip in closures)
-  const clipId = selectedClipId
-  const sourceWidth = clip.sourceWidth
-  const sourceHeight = clip.sourceHeight
+  const { id: clipId, sourceWidth, sourceHeight } = clip
+  const isVideo = clip.trackId === 'video'
+  const { fullWidth, fullHeight, crop } = pictureBox(clip, settings)
+  const isChanged =
+    !!settings && (Object.keys(ORIGINAL) as (keyof ClipSettings)[]).some((k) => settings[k] !== ORIGINAL[k])
 
-  // Display values for sliders: local drag value ?? store value ?? default
-  const blurDisplay = localBlur ?? settings?.blur ?? 0
-  const brightnessDisplay = localBrightness ?? settings?.brightness ?? 0
-  const contrastDisplay = localContrast ?? settings?.contrast ?? 1.0
-  const saturationDisplay = localSaturation ?? settings?.saturation ?? 1.0
-
-  // Crop display values: use stored crop or default to source dimensions
-  const cropX = settings?.crop?.x ?? 0
-  const cropY = settings?.crop?.y ?? 0
-  const cropWidth = settings?.crop?.width ?? sourceWidth
-  const cropHeight = settings?.crop?.height ?? sourceHeight
-
-  // Resize display values: use stored resize or default to source dimensions
-  const resizeWidth = settings?.resize?.width ?? sourceWidth
-  const resizeHeight = settings?.resize?.height ?? sourceHeight
-
-  // Commit handler helpers
-  function commitBlur(value: string) {
-    const parsed = parseInt(value, 10)
-    if (!isNaN(parsed)) updateClipSettings(clipId, { blur: parsed })
-    setLocalBlur(null)
+  function slider(key: SliderKey) {
+    const props = SLIDERS[key]
+    const set = (value: number) => updateClipSettings(clipId, { [key]: value })
+    return (
+      <SliderField
+        key={key + clipId}
+        {...props}
+        value={settings?.[key] ?? props.start}
+        onPreview={(value) => withoutHistory(() => set(value))}
+        // One undo step for the whole move: back to where it started, then to where it ended
+        onCommit={(from, to) => {
+          withoutHistory(() => set(from))
+          set(to)
+        }}
+      />
+    )
   }
 
-  function commitBrightness(value: string) {
-    const parsed = parseFloat(value)
-    if (!isNaN(parsed)) updateClipSettings(clipId, { brightness: parsed })
-    setLocalBrightness(null)
+  function setCrop(patch: Partial<typeof crop>) {
+    const next = { ...crop, ...patch }
+    // Never outside the picture: ffmpeg refuses such a crop
+    next.width = Math.min(next.width, fullWidth - next.x)
+    next.height = Math.min(next.height, fullHeight - next.y)
+    updateClipSettings(clipId, { crop: next })
   }
 
-  function commitContrast(value: string) {
-    const parsed = parseFloat(value)
-    if (!isNaN(parsed)) updateClipSettings(clipId, { contrast: parsed })
-    setLocalContrast(null)
-  }
-
-  function commitSaturation(value: string) {
-    const parsed = parseFloat(value)
-    if (!isNaN(parsed)) updateClipSettings(clipId, { saturation: parsed })
-    setLocalSaturation(null)
-  }
-
-  // Crop change handler
-  function handleCropChange(field: 'x' | 'y' | 'width' | 'height', value: string) {
-    const parsed = parseInt(value, 10)
-    if (isNaN(parsed)) return
-    const currentCrop = {
-      x: cropX,
-      y: cropY,
-      width: cropWidth,
-      height: cropHeight,
+  function setSize(field: 'width' | 'height', value: number) {
+    const ratio = sourceHeight > 0 ? sourceWidth / sourceHeight : null
+    let width = field === 'width' ? value : fullWidth
+    let height = field === 'height' ? value : fullHeight
+    if (aspectLocked && ratio) {
+      if (field === 'width') height = Math.max(2, Math.round(value / ratio))
+      else width = Math.max(2, Math.round(value * ratio))
     }
-    updateClipSettings(clipId, {
-      crop: { ...currentCrop, [field]: parsed },
-    })
-  }
-
-  // Resize change handler with aspect ratio lock
-  function handleResizeChange(field: 'width' | 'height', value: string) {
-    const parsed = parseInt(value, 10)
-    if (isNaN(parsed)) return
-
-    const aspectRatio = sourceHeight !== 0 ? sourceWidth / sourceHeight : null
-
-    let newWidth = resizeWidth
-    let newHeight = resizeHeight
-
-    if (field === 'width') {
-      newWidth = parsed
-      if (aspectLocked && aspectRatio !== null) {
-        newHeight = Math.round(parsed / aspectRatio)
-      }
-    } else {
-      newHeight = parsed
-      if (aspectLocked && aspectRatio !== null) {
-        newWidth = Math.round(parsed * aspectRatio)
-      }
-    }
-
-    updateClipSettings(clipId, { resize: { width: newWidth, height: newHeight } })
+    // The crop is measured on the resized picture: when it no longer fits, it starts over
+    const fits = crop.x + crop.width <= width && crop.y + crop.height <= height
+    updateClipSettings(clipId, { resize: { width, height }, crop: fits ? (settings?.crop ?? null) : null })
   }
 
   return (
-    <div className="flex-none w-60 bg-zinc-900 border-l border-zinc-800 flex flex-col overflow-y-auto">
-      {/* Header */}
-      <h3 className="text-sm font-medium text-zinc-300 truncate px-3 py-2 border-b border-zinc-800">
-        {clip.sourceFile.name}
-      </h3>
-
-      {/* Filters section */}
-      <div className="px-3 pt-3 pb-1 text-xs font-semibold text-zinc-400 uppercase tracking-wide">
-        Filters
+    <aside aria-label={T.inspector} className={`${PANEL} overflow-y-auto pb-4`}>
+      <div className="flex items-center gap-3 border-b border-line px-4 py-3">
+        <div className="flex h-10 w-14 flex-none items-center justify-center overflow-hidden rounded-md bg-sound">
+          {isVideo && clip.thumbnailUrls[0] ? (
+            <img src={clip.thumbnailUrls[0]} alt="" className="size-full object-cover" />
+          ) : (
+            <AudioLines size={20} className="text-sound-wave" />
+          )}
+        </div>
+        <div className="min-w-0">
+          <h2 className="truncate text-sm font-semibold">{clip.sourceFile.name}</h2>
+          <p className="text-[13px] text-mute tabular-nums">
+            {isVideo && `${sourceWidth}×${sourceHeight}, `}
+            {formatClock(clip.endTime - clip.startTime)}
+          </p>
+        </div>
+        {isChanged && (
+          <button
+            onClick={() => updateClipSettings(clipId, ORIGINAL)}
+            className={`${ICON} -mr-2 ml-auto`}
+            aria-label={T.reset}
+            title={T.reset}
+          >
+            <RotateCcw size={16} />
+          </button>
+        )}
       </div>
 
-      {/* Blur slider */}
-      <div className="px-3 py-1.5">
-        <div className="flex justify-between text-xs text-zinc-400 mb-1">
-          <span>Blur</span>
-          <span>{blurDisplay}</span>
-        </div>
-        <input
-          type="range"
-          min={0}
-          max={10}
-          step={1}
-          value={blurDisplay}
-          onChange={(e) => setLocalBlur(parseInt(e.target.value, 10))}
-          onPointerUp={(e) => commitBlur((e.target as HTMLInputElement).value)}
-          onTouchEnd={(e) => commitBlur((e.target as HTMLInputElement).value)}
-          className="w-full"
-          style={{ accentColor: '#3b82f6' }}
-        />
-      </div>
+      {isVideo && (
+        <>
+          <Heading>{T.picture}</Heading>
+          {(['brightness', 'contrast', 'saturation', 'blur'] as const).map(slider)}
+        </>
+      )}
 
-      {/* Brightness slider */}
-      <div className="px-3 py-1.5">
-        <div className="flex justify-between text-xs text-zinc-400 mb-1">
-          <span>Brightness</span>
-          <span>{brightnessDisplay.toFixed(2)}</span>
-        </div>
-        <input
-          type="range"
-          min={-1.0}
-          max={1.0}
-          step={0.05}
-          value={brightnessDisplay}
-          onChange={(e) => setLocalBrightness(parseFloat(e.target.value))}
-          onPointerUp={(e) => commitBrightness((e.target as HTMLInputElement).value)}
-          onTouchEnd={(e) => commitBrightness((e.target as HTMLInputElement).value)}
-          className="w-full"
-          style={{ accentColor: '#3b82f6' }}
-        />
-      </div>
+      <Heading>{T.sound}</Heading>
+      {slider('volume')}
 
-      {/* Contrast slider */}
-      <div className="px-3 py-1.5">
-        <div className="flex justify-between text-xs text-zinc-400 mb-1">
-          <span>Contrast</span>
-          <span>{contrastDisplay.toFixed(2)}</span>
-        </div>
-        <input
-          type="range"
-          min={0.0}
-          max={2.0}
-          step={0.05}
-          value={contrastDisplay}
-          onChange={(e) => setLocalContrast(parseFloat(e.target.value))}
-          onPointerUp={(e) => commitContrast((e.target as HTMLInputElement).value)}
-          onTouchEnd={(e) => commitContrast((e.target as HTMLInputElement).value)}
-          className="w-full"
-          style={{ accentColor: '#3b82f6' }}
-        />
-      </div>
-
-      {/* Saturation slider */}
-      <div className="px-3 py-1.5">
-        <div className="flex justify-between text-xs text-zinc-400 mb-1">
-          <span>Saturation</span>
-          <span>{saturationDisplay.toFixed(2)}</span>
-        </div>
-        <input
-          type="range"
-          min={0.0}
-          max={3.0}
-          step={0.05}
-          value={saturationDisplay}
-          onChange={(e) => setLocalSaturation(parseFloat(e.target.value))}
-          onPointerUp={(e) => commitSaturation((e.target as HTMLInputElement).value)}
-          onTouchEnd={(e) => commitSaturation((e.target as HTMLInputElement).value)}
-          className="w-full"
-          style={{ accentColor: '#3b82f6' }}
-        />
-      </div>
-
-      {/* Crop section */}
-      <div className="px-3 pt-3 pb-1 text-xs font-semibold text-zinc-400 uppercase tracking-wide">
-        Crop
-      </div>
-      <div className="px-3 pb-2 grid grid-cols-2 gap-2">
-        <div>
-          <label className="text-xs text-zinc-400">X</label>
-          <input
-            type="number"
-            min={0}
-            value={cropX}
-            onChange={(e) => handleCropChange('x', e.target.value)}
-            className="w-full bg-zinc-800 border border-zinc-700 rounded px-2 py-1 text-xs text-white"
-          />
-        </div>
-        <div>
-          <label className="text-xs text-zinc-400">Y</label>
-          <input
-            type="number"
-            min={0}
-            value={cropY}
-            onChange={(e) => handleCropChange('y', e.target.value)}
-            className="w-full bg-zinc-800 border border-zinc-700 rounded px-2 py-1 text-xs text-white"
-          />
-        </div>
-        <div>
-          <label className="text-xs text-zinc-400">Width</label>
-          <input
-            type="number"
-            min={0}
-            value={cropWidth}
-            onChange={(e) => handleCropChange('width', e.target.value)}
-            className="w-full bg-zinc-800 border border-zinc-700 rounded px-2 py-1 text-xs text-white"
-          />
-        </div>
-        <div>
-          <label className="text-xs text-zinc-400">Height</label>
-          <input
-            type="number"
-            min={0}
-            value={cropHeight}
-            onChange={(e) => handleCropChange('height', e.target.value)}
-            className="w-full bg-zinc-800 border border-zinc-700 rounded px-2 py-1 text-xs text-white"
-          />
-        </div>
-      </div>
-
-      {/* Resize section */}
-      <div className="px-3 pt-3 pb-1 text-xs font-semibold text-zinc-400 uppercase tracking-wide">
-        Resize
-      </div>
-      <div className="px-3 pb-3">
-        <div className="flex items-center gap-2 mb-2">
-          <div className="flex-1">
-            <label className="text-xs text-zinc-400">Width</label>
-            <input
-              type="number"
-              min={1}
-              value={resizeWidth}
-              onChange={(e) => handleResizeChange('width', e.target.value)}
-              className="w-full bg-zinc-800 border border-zinc-700 rounded px-2 py-1 text-xs text-white"
-            />
+      {isVideo && (
+        <>
+          <Heading>{T.crop}</Heading>
+          <div className="grid grid-cols-2 gap-2 px-4 pt-1.5">
+            <NumberField label={T.x} min={0} max={fullWidth - 2} value={crop.x} onCommit={(x) => setCrop({ x })} />
+            <NumberField label={T.y} min={0} max={fullHeight - 2} value={crop.y} onCommit={(y) => setCrop({ y })} />
+            <NumberField label={T.width} min={2} max={fullWidth - crop.x} value={crop.width} onCommit={(width) => setCrop({ width })} />
+            <NumberField label={T.height} min={2} max={fullHeight - crop.y} value={crop.height} onCommit={(height) => setCrop({ height })} />
           </div>
-          <div className="flex-1">
-            <label className="text-xs text-zinc-400">Height</label>
-            <input
-              type="number"
-              min={1}
-              value={resizeHeight}
-              onChange={(e) => handleResizeChange('height', e.target.value)}
-              className="w-full bg-zinc-800 border border-zinc-700 rounded px-2 py-1 text-xs text-white"
-            />
+
+          <Heading>{T.resize}</Heading>
+          <div className="grid grid-cols-2 gap-2 px-4 pt-1.5">
+            <NumberField label={T.width} min={2} value={fullWidth} onCommit={(v) => setSize('width', v)} />
+            <NumberField label={T.height} min={2} value={fullHeight} onCommit={(v) => setSize('height', v)} />
           </div>
-        </div>
-        <div className="flex items-center gap-2">
           <button
             onClick={() => setAspectLocked(!aspectLocked)}
-            className="p-1 rounded hover:bg-zinc-700"
-            aria-label={aspectLocked ? 'Lock aspect ratio' : 'Unlock aspect ratio'}
+            aria-label={T.lockRatio}
+            aria-pressed={aspectLocked}
+            className="mx-2 mt-1.5 flex items-center gap-2 rounded-md px-2 py-1.5 text-[13px] text-mute hover:text-text"
           >
-            {aspectLocked ? <Lock size={14} /> : <Unlock size={14} />}
+            {aspectLocked ? <Lock size={14} className="text-accent" /> : <Unlock size={14} />}
+            {aspectLocked ? T.ratioLocked : T.ratioFree}
           </button>
-          <span className="text-xs text-zinc-500">
-            {aspectLocked ? 'Aspect ratio locked' : 'Aspect ratio unlocked'}
-          </span>
-        </div>
-      </div>
-    </div>
+        </>
+      )}
+
+    </aside>
   )
 }

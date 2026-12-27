@@ -1,21 +1,28 @@
 import { useStore } from '../store'
+import { T } from '../texts'
 
 export function ExportProgressBar() {
-  const status = useStore(s => s.export.status)
-  const progress = useStore(s => s.export.progress)
+  const status = useStore((s) => s.export.status)
+  const progress = useStore((s) => s.export.progress)
 
-  if (status !== 'rendering' && status !== 'error') return null
+  if (status === 'idle') return null
+
+  const text = {
+    rendering: progress === 0 ? T.exportPreparing : `${T.exportRunning}: ${progress}%`,
+    done: T.exportDone,
+    error: T.exportFailed,
+  }[status]
 
   return (
-    <div className="flex-none w-full">
-      <div className={`h-1.5 w-full ${status === 'error' ? 'bg-red-900' : 'bg-zinc-800'}`}>
-        <div
-          className={`h-full transition-all duration-300 ease-out ${status === 'error' ? 'bg-red-500' : 'bg-blue-500'}`}
-          style={{ width: `${progress}%` }}
-        />
-      </div>
-      {status === 'error' && (
-        <p className="text-xs text-red-400 px-4 py-1">Export failed. Try again.</p>
+    <div className="flex-none border-b border-line bg-panel" role="status">
+      <p className={`px-4 py-2 text-sm tabular-nums ${status === 'error' ? 'text-danger' : 'text-text'}`}>{text}</p>
+      {status === 'rendering' && (
+        <div className="h-[3px] bg-raised">
+          <div
+            className={`h-full bg-accent transition-all duration-300 ease-out ${progress === 0 ? 'animate-pulse' : ''}`}
+            style={{ width: `${Math.max(3, progress)}%` }}
+          />
+        </div>
       )}
     </div>
   )

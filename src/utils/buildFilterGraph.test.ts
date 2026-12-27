@@ -345,10 +345,10 @@ describe('FORMAT_MAP', () => {
     expect(FORMAT_MAP.mp4.args).toContain('23')
   })
 
-  it('webm has ext="webm", codec="libvpx-vp9", args with -deadline realtime', () => {
+  it('webm has ext="webm", codec="libvpx" (VP9 crashes in ffmpeg.wasm), args with -deadline realtime', () => {
     expect(FORMAT_MAP.webm.ext).toBe('webm')
     expect(FORMAT_MAP.webm.mime).toBe('video/webm')
-    expect(FORMAT_MAP.webm.codec).toBe('libvpx-vp9')
+    expect(FORMAT_MAP.webm.codec).toBe('libvpx')
     expect(FORMAT_MAP.webm.args).toContain('-deadline')
     expect(FORMAT_MAP.webm.args).toContain('realtime')
   })

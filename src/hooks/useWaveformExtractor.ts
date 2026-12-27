@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react'
-import { useStore } from '../store'
+import { useStore, withoutHistory } from '../store'
 import { extractPeaks } from '../utils/extractPeaks'
 
 export function useWaveformExtractor() {
@@ -29,11 +29,11 @@ export function useWaveformExtractor() {
             const audioBuffer = await ctx.decodeAudioData(arrayBuffer)
             const peaks = extractPeaks(audioBuffer)
 
-            useStore.getState().setWaveformPeaks(clipId, peaks)
-          } catch (err) {
-            console.error(`Waveform extraction failed for clip ${clipId}:`, err)
-          } finally {
+            withoutHistory(() => useStore.getState().setWaveformPeaks(clipId, peaks))
             inFlightRef.current.delete(clipId)
+          } catch (err) {
+            // Stays marked: a file that cannot be decoded must not be tried again at every change
+            console.error(`Waveform extraction failed for clip ${clipId}:`, err)
           }
         })()
       }

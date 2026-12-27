@@ -1,24 +1,37 @@
 import { useState, useCallback, useRef, useEffect } from 'react'
 import { useStore } from '../store'
+import { T } from '../texts'
 
+const VIDEO_EXT = /\.(mp4|m4v|mov|webm|mkv|avi|ogv|3gp|ts)$/i
+const AUDIO_EXT = /\.(mp3|m4a|aac|wav|ogg|oga|opus|flac)$/i
+
+/** Some systems hand over files without a type (often .mkv): then the extension decides. */
 function getTrackId(file: File): 'video' | 'audio' | null {
-  if (file.type.startsWith('video/')) return 'video'
-  if (file.type.startsWith('audio/')) return 'audio'
+  if (file.type.startsWith('video/') || (!file.type && VIDEO_EXT.test(file.name))) return 'video'
+  if (file.type.startsWith('audio/') || (!file.type && AUDIO_EXT.test(file.name))) return 'audio'
   return null
 }
 
-function getFileMetadata(file: File): Promise<{ duration: number; width: number; height: number }> {
+function getFileMetadata(
+  file: File,
+  isVideo: boolean,
+): Promise<{ duration: number; width: number; height: number }> {
   return new Promise((resolve, reject) => {
     const url = URL.createObjectURL(file)
-    const isVideo = file.type.startsWith('video/')
     const el = document.createElement(isVideo ? 'video' : 'audio')
     el.preload = 'metadata'
-    el.onloadedmetadata = () => {
-      const duration = el.duration
-      const width = isVideo ? (el as HTMLVideoElement).videoWidth : 0
-      const height = isVideo ? (el as HTMLVideoElement).videoHeight : 0
+    const finish = () => {
+      const { duration } = el
+      const { videoWidth: width = 0, videoHeight: height = 0 } = el as HTMLVideoElement
       URL.revokeObjectURL(url)
-      resolve({ duration, width, height })
+      if (Number.isFinite(duration) && duration > 0) resolve({ duration, width, height })
+      else reject(new Error(`No duration in ${file.name}`))
+    }
+    el.onloadedmetadata = () => {
+      if (Number.isFinite(el.duration)) return finish()
+      // Recordings made in a browser carry no duration; jumping to the end makes it known
+      el.ondurationchange = () => Number.isFinite(el.duration) && finish()
+      el.currentTime = Number.MAX_SAFE_INTEGER
     }
     el.onerror = () => {
       URL.revokeObjectURL(url)
@@ -32,19 +45,23 @@ export function useFileImport() {
   const [showOverlay, setShowOverlay] = useState(false)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
-  const importFile = useCallback(async (file: File) => {
-    const trackId = getTrackId(file)
-    if (!trackId) return // silently ignore unsupported types
-    const { duration, width, height } = await getFileMetadata(file)
-    useStore.getState().addClip(file, trackId, duration, width, height)
-  }, [])
+  const [notice, setNotice] = useState<string | null>(null)
 
-  const importFiles = useCallback(
-    (files: FileList | File[]) => {
-      Array.from(files).forEach(importFile)
-    },
-    [importFile],
-  )
+  // One after another, so the clips land on the timeline in the order they were chosen
+  const importFiles = useCallback(async (files: FileList | File[]) => {
+    setNotice(null)
+    for (const file of Array.from(files)) {
+      const trackId = getTrackId(file)
+      try {
+        if (!trackId) throw new Error(`Unsupported type: ${file.type || file.name}`)
+        const { duration, width, height } = await getFileMetadata(file, trackId === 'video')
+        useStore.getState().addClip(file, trackId, duration, width, height)
+      } catch (err) {
+        console.error('Import failed:', err)
+        setNotice(T.unsupportedFile(file.name))
+      }
+    }
+  }, [])
 
   useEffect(() => {
     const handleDragOver = (e: DragEvent) => {
@@ -63,7 +80,7 @@ export function useFileImport() {
       e.preventDefault()
       setShowOverlay(false)
       if (e.dataTransfer?.files) {
-        importFiles(e.dataTransfer.files)
+        void importFiles(Array.from(e.dataTransfer.files))
       }
     }
 
@@ -84,12 +101,12 @@ export function useFileImport() {
   const handleFileInputChange = useCallback(
     (e: React.ChangeEvent<HTMLInputElement>) => {
       if (e.target.files) {
-        importFiles(e.target.files)
+        void importFiles(Array.from(e.target.files))
         e.target.value = '' // reset so same file can be re-imported
       }
     },
     [importFiles],
   )
 
-  return { showOverlay, fileInputRef, openFilePicker, handleFileInputChange }
+  return { showOverlay, fileInputRef, openFilePicker, handleFileInputChange, importFiles, notice, setNotice }
 }

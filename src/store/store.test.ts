@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach } from 'vitest'
+import { CLIP_COLORS } from '../constants/clipColors'
 import { useStore, resetColorIndex } from './index'
 import type { Clip } from './types'
 
@@ -150,7 +151,7 @@ describe('Store actions', () => {
     expect(clip.trackId).toBe('video')
     expect(clip.startTime).toBe(0)
     expect(clip.endTime).toBe(mockDuration)
-    expect(clip.color).toBe('#3b82f6')
+    expect(clip.color).toBe(CLIP_COLORS[0])
     expect(clip.thumbnailUrls).toEqual([])
   })
 
@@ -191,8 +192,8 @@ describe('Store actions', () => {
     useStore.getState().addClip(mockFile, 'video', 5)
     const { clips, tracks } = useStore.getState()
     const [firstId, secondId] = tracks.video.clipIds
-    expect(clips[firstId].color).toBe('#3b82f6')
-    expect(clips[secondId].color).toBe('#8b5cf6')
+    expect(clips[firstId].color).toBe(CLIP_COLORS[0])
+    expect(clips[secondId].color).toBe(CLIP_COLORS[1])
   })
 
   it('moveClip updates clip.startTime and clip.endTime', () => {
@@ -226,6 +227,50 @@ describe('Store actions', () => {
     expect(clips[leftId].endTime).toBe(4)
     expect(clips[rightId].startTime).toBe(4)
     expect(clips[rightId].endTime).toBe(10)
+  })
+
+  it('splitClip shares the source between the halves, with no part repeated', () => {
+    useStore.getState().addClip(mockFile, 'video', 10)
+    const originalId = Object.keys(useStore.getState().clips)[0]
+    useStore.getState().trimClip(originalId, 1, 9)
+    useStore.getState().splitClip(originalId, 4)
+    const { clips, tracks } = useStore.getState()
+    const [left, right] = tracks.video.clipIds.map((id) => clips[id])
+    expect([left.trimStart, left.trimEnd]).toEqual([1, 4])
+    expect([right.trimStart, right.trimEnd]).toEqual([4, 9])
+  })
+
+  it('splitClip keeps the settings on both halves and moves the selection to the right one', () => {
+    useStore.getState().addClip(mockFile, 'video', 10)
+    const originalId = Object.keys(useStore.getState().clips)[0]
+    useStore.getState().selectClip(originalId)
+    useStore.getState().updateClipSettings(originalId, { blur: 3 })
+    useStore.getState().splitClip(originalId, 4)
+    const { clipSettings, tracks, ui } = useStore.getState()
+    const [leftId, rightId] = tracks.video.clipIds
+    expect(clipSettings[leftId].blur).toBe(3)
+    expect(clipSettings[rightId].blur).toBe(3)
+    expect(ui.selectedClipId).toBe(rightId)
+  })
+
+  it('trimClip never goes past the ends of the source file', () => {
+    useStore.getState().addClip(mockFile, 'video', 10)
+    const clipId = Object.keys(useStore.getState().clips)[0]
+    useStore.getState().moveClip(clipId, 5, 15)
+    useStore.getState().trimClip(clipId, 2, 20)
+    const clip = useStore.getState().clips[clipId]
+    expect([clip.startTime, clip.endTime, clip.trimStart, clip.trimEnd]).toEqual([5, 15, 0, 10])
+  })
+
+  it('selecting, zooming and playing add no undo step', () => {
+    useStore.getState().addClip(mockFile, 'video', 10)
+    const clipId = Object.keys(useStore.getState().clips)[0]
+    const steps = useStore.temporal.getState().pastStates.length
+    useStore.getState().selectClip(clipId)
+    useStore.getState().setPixelsPerSecond(50)
+    useStore.getState().setPlayhead(3)
+    useStore.getState().setPlaying(true)
+    expect(useStore.temporal.getState().pastStates).toHaveLength(steps)
   })
 
   it('splitClip removes original clip from clips record and track clipIds', () => {

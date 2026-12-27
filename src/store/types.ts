@@ -65,6 +65,8 @@ export interface StoreActions {
   setExportProgress: (progress: number) => void
   setWaveformPeaks: (clipId: string, peaks: WaveformBar[]) => void
   setPixelsPerSecond: (pps: number) => void
+  setPlayhead: (time: number) => void
+  setPlaying: (isPlaying: boolean) => void
 }
 
 export interface StoreState extends StoreActions {

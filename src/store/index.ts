@@ -33,8 +33,8 @@ export const useStore = create<StoreState>()(
         set((state) => {
           const id = crypto.randomUUID()
           const track = state.tracks[trackId]
-          const lastClipId = track.clipIds[track.clipIds.length - 1]
-          const startTime = lastClipId ? state.clips[lastClipId].endTime : 0
+          // After the last clip in time, which is not always the last one imported
+          const startTime = track.clipIds.reduce((max, c) => Math.max(max, state.clips[c]?.endTime ?? 0), 0)
           const endTime = startTime + duration
           const color = CLIP_COLORS[colorIndex % CLIP_COLORS.length]
           colorIndex++
@@ -51,7 +51,7 @@ export const useStore = create<StoreState>()(
             trimEnd: duration,
             color,
             thumbnailUrls: [],
-          waveformPeaks: null,
+            waveformPeaks: null,
           }
           return {
             clips: { ...state.clips, [id]: clip },
@@ -79,17 +79,19 @@ export const useStore = create<StoreState>()(
         set((state) => {
           const clip = state.clips[clipId]
           if (!clip) return state
-          const startDelta = newStart - clip.startTime
-          const endDelta = newEnd - clip.endTime
+          // Timeline seconds become source seconds through the clip's speed; never past the ends of the file
+          const speed = state.clipSettings[clipId]?.speed ?? 1
+          const trimStart = Math.max(0, clip.trimStart + (newStart - clip.startTime) * speed)
+          const trimEnd = Math.min(clip.sourceDuration, clip.trimEnd + (newEnd - clip.endTime) * speed)
           return {
             clips: {
               ...state.clips,
               [clipId]: {
                 ...clip,
-                startTime: newStart,
-                endTime: newEnd,
-                trimStart: clip.trimStart + startDelta,
-                trimEnd: clip.trimEnd + endDelta,
+                startTime: clip.startTime + (trimStart - clip.trimStart) / speed,
+                endTime: clip.endTime + (trimEnd - clip.trimEnd) / speed,
+                trimStart,
+                trimEnd,
               },
             },
           }
@@ -105,11 +107,21 @@ export const useStore = create<StoreState>()(
           }
           const leftId = crypto.randomUUID()
           const rightId = crypto.randomUUID()
-          const leftClip = { ...clip, id: leftId, endTime: splitTime }
-          const rightClip = { ...clip, id: rightId, startTime: splitTime }
+          const settings = state.clipSettings[clipId]
+          const cut = clip.trimStart + (splitTime - clip.startTime) * (settings?.speed ?? 1)
+          const leftClip = { ...clip, id: leftId, endTime: splitTime, trimEnd: cut }
+          const rightClip = { ...clip, id: rightId, startTime: splitTime, trimStart: cut }
           // Remove original, add left and right
-          const { [clipId]: _removed, ...remainingClips } = state.clips
-          const newClips = { ...remainingClips, [leftId]: leftClip, [rightId]: rightClip }
+          const newClips = { ...state.clips, [leftId]: leftClip, [rightId]: rightClip }
+          delete newClips[clipId]
+          // Both halves keep the look of the original
+          const newSettings = settings
+            ? {
+                ...state.clipSettings,
+                [leftId]: { ...settings, clipId: leftId },
+                [rightId]: { ...settings, clipId: rightId },
+              }
+            : state.clipSettings
           // Replace original id in track with [leftId, rightId]
           const track = state.tracks[clip.trackId]
           const origIdx = track.clipIds.indexOf(clipId)
@@ -121,10 +133,13 @@ export const useStore = create<StoreState>()(
           ]
           return {
             clips: newClips,
+            clipSettings: newSettings,
             tracks: {
               ...state.tracks,
               [clip.trackId]: { ...track, clipIds: newClipIds },
             },
+            ui:
+              state.ui.selectedClipId === clipId ? { ...state.ui, selectedClipId: rightId } : state.ui,
           }
         })
       },
@@ -133,7 +148,8 @@ export const useStore = create<StoreState>()(
         set((state) => {
           const clip = state.clips[clipId]
           if (!clip) return state
-          const { [clipId]: _removed, ...remainingClips } = state.clips
+          const remainingClips = { ...state.clips }
+          delete remainingClips[clipId]
           const track = state.tracks[clip.trackId]
           return {
             clips: remainingClips,
@@ -209,13 +225,37 @@ export const useStore = create<StoreState>()(
         const clamped = Math.min(400, Math.max(5, pps))
         set({ ui: { ...state.ui, pixelsPerSecond: clamped } })
       },
+
+      setPlayhead: (time) => {
+        set((state) => ({ ui: { ...state.ui, playheadTime: Math.max(0, time) } }))
+      },
+
+      setPlaying: (isPlaying) => {
+        set((state) => ({ ui: { ...state.ui, isPlaying } }))
+      },
     }),
     {
       partialize: (state): TrackedState => {
         // eslint-disable-next-line @typescript-eslint/no-unused-vars
-        const { ui, export: _export, addClip, moveClip, trimClip, splitClip, deleteClip, selectClip, setActiveTool, updateClipSettings, setExportStatus, setExportProgress, setWaveformPeaks, setPixelsPerSecond, ...tracked } = state
+        const { ui, export: _export, addClip, moveClip, trimClip, splitClip, deleteClip, selectClip, setActiveTool, updateClipSettings, setExportStatus, setExportProgress, setWaveformPeaks, setPixelsPerSecond, setPlayhead, setPlaying, ...tracked } = state
         return tracked
       },
+      // Selecting, zooming, playing or exporting must not add an undo step
+      equality: (past, current) =>
+        past.tracks === current.tracks &&
+        past.clips === current.clips &&
+        past.clipSettings === current.clipSettings,
     },
   ),
 )
+
+/** Changes that are not the person's own edits (thumbnails, a slider still moving) stay out of undo. */
+export function withoutHistory(change: () => void) {
+  const { pause, resume } = useStore.temporal.getState()
+  pause()
+  try {
+    change()
+  } finally {
+    resume()
+  }
+}

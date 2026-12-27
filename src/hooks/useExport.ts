@@ -2,9 +2,18 @@ import { useRef } from 'react'
 import type { FFmpeg } from '@ffmpeg/ffmpeg'
 import { fetchFile } from '@ffmpeg/util'
 import { useStore } from '../store'
-import { getFFmpeg, enqueueFFmpegJob, resetFFmpegInstance } from '../utils/ffmpegSingleton'
-import { buildVfFilter, buildAfFilter, FORMAT_MAP, buildOutputFilename } from '../utils/buildFilterGraph'
-import type { ExportFormat } from '../utils/buildFilterGraph'
+import { getFFmpeg, enqueueFFmpegJob, terminateFFmpeg } from '../utils/ffmpegSingleton'
+import {
+  AUDIO_CODEC,
+  FORMAT_MAP,
+  buildAfFilter,
+  buildMixFilter,
+  buildOutputFilename,
+  buildVfFilter,
+} from '../utils/buildFilterGraph'
+import type { AudioPart, ExportFormat } from '../utils/buildFilterGraph'
+import { outputSize, planVideo, projectDuration, sourceTimeAt } from '../utils/timelinePlan'
+import type { Clip } from '../store/types'
 
 // Module-level state for the last successful export's download URL and filename
 let downloadUrl: string | null = null
@@ -34,256 +43,207 @@ function performDownload() {
   a.click()
 }
 
-/**
- * Runs ff.exec(args), captures FFmpeg log output, and throws a clear error
- * (with logs printed to console) if the process exits non-zero.
- */
+/** Runs ffmpeg, collects its log, and fails with that log if it exits non-zero. */
 async function execAndCheck(ff: FFmpeg, args: string[], label: string): Promise<void> {
-  const logs: string[] = []
-  const logHandler = ({ message }: { message: string }) => logs.push(message)
-  ff.on('log', logHandler)
+  const { exitCode, log } = await execWithLog(ff, args)
+  if (exitCode !== 0) {
+    console.error(`[ffmpeg] ${label} failed (exit ${exitCode}):\n${log}`)
+    throw new Error(`FFmpeg ${label} failed (exit ${exitCode})`)
+  }
+}
+
+async function execWithLog(ff: FFmpeg, args: string[]): Promise<{ exitCode: number; log: string }> {
+  const lines: string[] = []
+  const onLog = ({ message }: { message: string }) => lines.push(message)
+  ff.on('log', onLog)
   try {
-    const exitCode = await ff.exec(args)
-    if (exitCode !== 0) {
-      console.error(`[ffmpeg] ${label} failed (exit ${exitCode}):\n${logs.join('\n')}`)
-      throw new Error(`FFmpeg ${label} failed (exit ${exitCode})`)
-    }
+    return { exitCode: await ff.exec(args), log: lines.join('\n') }
   } finally {
-    ff.off('log', logHandler)
+    ff.off('log', onLog)
+  }
+}
+
+/** Reading a file without an output always "fails", but the log lists its streams. */
+async function hasSound(ff: FFmpeg, input: string): Promise<boolean> {
+  const { log } = await execWithLog(ff, ['-hide_banner', '-i', input])
+  return /Stream #.*: Audio:/.test(log)
+}
+
+const GIF_WIDTH = 480
+
+/** Encodes the film described by the store and returns its bytes. `isCancelled` is asked between steps. */
+async function render(ff: FFmpeg, format: ExportFormat, isCancelled: () => boolean): Promise<Uint8Array<ArrayBuffer>> {
+  const { clips, clipSettings, setExportProgress } = useStore.getState()
+  const plan = planVideo(clips)
+  if (plan.length === 0) throw new Error('No video clips to export')
+
+  const isGif = format === 'gif'
+  // GIF goes through an mp4 first: its colours are chosen from the whole film at the end
+  const { ext, codec, args: codecArgs } = FORMAT_MAP[isGif ? 'mp4' : format]
+  const total = projectDuration(clips)
+  const fps = isGif ? 15 : 30
+  const size = outputSize(clips)
+  const scale = isGif ? Math.min(1, GIF_WIDTH / size.width) : 1
+  const width = 2 * Math.round((size.width * scale) / 2)
+  const height = 2 * Math.round((size.height * scale) / 2)
+
+  const written = new Set<string>()
+  const write = async (name: string, data: Uint8Array | string) => {
+    await ff.writeFile(name, data)
+    written.add(name)
+  }
+  const remove = async (name: string) => {
+    if (written.delete(name)) await ff.deleteFile(name).catch(() => undefined)
+  }
+
+  // Pieces cut from the same file read it once
+  let source: { file: File; name: string; sound: boolean } | null = null
+  const open = async (file: File) => {
+    if (source?.file !== file) {
+      if (source) await remove(source.name)
+      const name = `source_${crypto.randomUUID()}`
+      await write(name, await fetchFile(file))
+      source = { file, name, sound: await hasSound(ff, name) }
+    }
+    return source
+  }
+
+  const sounds: AudioPart[] = []
+  const addSound = async (clip: Clip, input: string, start: number, end: number) => {
+    const settings = clipSettings[clip.id]
+    const speed = settings?.speed ?? 1
+    const volume = settings?.volume ?? 1
+    if (volume === 0) return
+    const file = `sound_${sounds.length}.flac`
+    const filters = [buildAfFilter(speed, volume), 'aresample=48000', 'aformat=sample_fmts=s16:channel_layouts=stereo']
+    await execAndCheck(
+      ff,
+      [
+        '-ss', String(sourceTimeAt(clip, start, speed)), '-t', String((end - start) * speed), '-i', input,
+        '-vn', '-af', filters.filter(Boolean).join(','), '-c:a', 'flac', file,
+      ],
+      `sound of ${clip.id}`,
+    )
+    written.add(file)
+    sounds.push({ file, start })
+  }
+
+  try {
+    // 1. Every stretch of picture becomes a file of the same size, rate and colours
+    const pieces: string[] = []
+    for (const [i, segment] of plan.entries()) {
+      if (isCancelled()) throw new Error('Cancelled')
+      const seconds = segment.end - segment.start
+      const piece = `piece_${i}.${ext}`
+      const clip = segment.clipId ? clips[segment.clipId] : null
+      const input: string[] = []
+      const filters: string[] = []
+      if (clip) {
+        const settings = clipSettings[clip.id]
+        const speed = settings?.speed ?? 1
+        const { name, sound } = await open(clip.sourceFile)
+        input.push('-ss', String(sourceTimeAt(clip, segment.start, speed)), '-t', String(seconds * speed), '-i', name)
+        const look = buildVfFilter(settings)
+        if (look) filters.push(look)
+        filters.push(
+          `scale=${width}:${height}:force_original_aspect_ratio=decrease`,
+          `pad=${width}:${height}:trunc((ow-iw)/2):trunc((oh-ih)/2)`,
+          'setsar=1',
+          // Holds the last frame if the file ends a moment before the timeline says so
+          `fps=${fps}`,
+          'tpad=stop_mode=clone:stop_duration=1',
+        )
+        if (sound && !isGif) await addSound(clip, name, segment.start, segment.end)
+      } else {
+        input.push('-f', 'lavfi', '-i', `color=c=black:s=${width}x${height}:r=${fps}`)
+        filters.push('setsar=1')
+      }
+
+      const onProgress = ({ progress }: { progress: number }) => {
+        if (isCancelled() || !Number.isFinite(progress)) return
+        const done = segment.start + Math.max(0, Math.min(1, progress)) * seconds
+        setExportProgress(Math.round((done / total) * 90))
+      }
+      ff.on('progress', onProgress)
+      try {
+        await execAndCheck(
+          ff,
+          [
+            ...input, '-an', '-vf', filters.join(','), '-t', String(seconds),
+            '-pix_fmt', 'yuv420p', '-colorspace', 'bt709', '-color_trc', 'bt709', '-color_primaries', 'bt709',
+            '-c:v', codec!, ...codecArgs, piece,
+          ],
+          `piece ${i + 1}/${plan.length}`,
+        )
+        written.add(piece)
+        pieces.push(piece)
+      } finally {
+        ff.off('progress', onProgress)
+      }
+    }
+
+    // 2. The clips from the audio track
+    if (!isGif) {
+      for (const clip of Object.values(clips)) {
+        if (isCancelled()) throw new Error('Cancelled')
+        if (clip.trackId !== 'audio') continue
+        const { name } = await open(clip.sourceFile)
+        await addSound(clip, name, clip.startTime, clip.endTime)
+      }
+    }
+    setExportProgress(93)
+
+    // 3. Everything together
+    await write('pieces.txt', pieces.map((p) => `file '${p}'`).join('\n'))
+    const output = `film.${FORMAT_MAP[format].ext}`
+    const args = ['-f', 'concat', '-safe', '0', '-i', 'pieces.txt']
+    if (isGif) {
+      args.push('-vf', 'split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4', '-loop', '0')
+    } else if (sounds.length > 0) {
+      for (const { file } of sounds) args.push('-i', file)
+      args.push('-filter_complex', buildMixFilter(sounds), '-map', '0:v', '-map', '[mix]', '-t', String(total))
+      args.push('-c:v', 'copy', ...AUDIO_CODEC[format])
+    } else {
+      args.push('-c', 'copy')
+    }
+    if (format === 'mp4' || format === 'mov') args.push('-movflags', '+faststart')
+    await execAndCheck(ff, [...args, output], 'final file')
+    written.add(output)
+    return (await ff.readFile(output)) as Uint8Array<ArrayBuffer>
+  } finally {
+    if (!isCancelled()) for (const name of [...written]) await remove(name)
   }
 }
 
 export function useExport() {
-  const cancelledRef = useRef(false)
+  // The export under way; a stopped one keeps its own number, so it cannot touch the next
+  const runRef = useRef(0)
 
   async function runExport(format: ExportFormat) {
-    cancelledRef.current = false
-    const { setExportStatus, setExportProgress } = useStore.getState()
-    setExportStatus('rendering')
+    const run = ++runRef.current
+    const isCancelled = () => run !== runRef.current
+    const { setExportStatus, setExportProgress, setPlaying } = useStore.getState()
+    setPlaying(false)
     setExportProgress(0)
-
-    // Revoke any previous download URL
-    if (downloadUrl) {
-      URL.revokeObjectURL(downloadUrl)
-      downloadUrl = null
-    }
-
+    setExportStatus('rendering')
     try {
-      const { tracks, clips, clipSettings } = useStore.getState()
-      const videoClipIds = tracks.video.clipIds.filter((id) => clips[id])
-      const audioClipIds = tracks.audio.clipIds.filter((id) => clips[id])
-      const totalClips = videoClipIds.length
-
-      if (totalClips === 0) throw new Error('No video clips to export')
-
-      const ff = await getFFmpeg()
-      const formatConfig = FORMAT_MAP[format]
-      const intermediateFiles: string[] = []
-
-      // Determine output resolution from first clip; normalize to even dimensions for libx264
-      const firstClip = clips[videoClipIds[0]]
-      const outputWidth = firstClip.sourceWidth || 1280
-      const outputHeight = firstClip.sourceHeight || 720
-      const normWidth = outputWidth % 2 === 0 ? outputWidth : outputWidth + 1
-      const normHeight = outputHeight % 2 === 0 ? outputHeight : outputHeight + 1
-
-      for (let i = 0; i < videoClipIds.length; i++) {
-        if (cancelledRef.current) return
-
-        const clipId = videoClipIds[i]
-        const clip = clips[clipId]
-        const settings = clipSettings[clipId]
-
-        await enqueueFFmpegJob(async () => {
-          const fileData = await fetchFile(clip.sourceFile)
-          const ext = clip.sourceFile.name.split('.').pop()?.toLowerCase() || 'mp4'
-          const inputName = `input_${clipId}.${ext}`
-
-          // GIF intermediates are mp4 (re-encoded to GIF in final pass)
-          const intermediateName = `clip_${i}.${format === 'gif' ? 'mp4' : formatConfig.ext}`
-
-          await ff.writeFile(inputName, fileData)
-
-          const trimStart = clip.trimStart
-          // trimClip() only updates startTime/endTime (timeline positions); trimStart/trimEnd are not
-          // kept in sync yet. Use endTime-startTime (the displayed timeline duration) for -t.
-          const duration = clip.endTime - clip.startTime
-          const speed = settings?.speed ?? 1
-          const sourceDuration = duration * speed
-
-          // Register per-clip progress handler
-          const handler = ({ progress: p }: { progress: number }) => {
-            const clipBase = i / totalClips
-            const clipFrac = 1 / totalClips
-            const pct = Math.round((clipBase + Math.max(0, Math.min(1, p)) * clipFrac) * 90)
-            useStore.getState().setExportProgress(pct)
-          }
-          ff.on('progress', handler)
-
-          console.log(`[export] clip ${i + 1}/${totalClips}: "${clip.sourceFile.name}" ${clip.sourceWidth}×${clip.sourceHeight} trim=${trimStart.toFixed(3)}s dur=${duration.toFixed(3)}s`)
-
-          try {
-            const execArgs: string[] = ['-ss', String(trimStart), '-i', inputName, '-t', String(sourceDuration)]
-
-            if (format === 'gif') {
-              // GIF: single-pass, no normalize scale, fps=15, scale=480:-2, lanczos
-              const userVf = buildVfFilter(settings, clip)
-              const gifVf = userVf
-                ? `${userVf},fps=15,scale=480:-2:flags=lanczos`
-                : 'fps=15,scale=480:-2:flags=lanczos'
-              execArgs.push('-vf', gifVf, '-loop', '0', intermediateName)
-            } else {
-              // Non-GIF: normalize fps, pixel format, dimensions, and color space so all
-              // intermediates are identical streams that concat -c copy can splice safely.
-              const userVf = buildVfFilter(settings, clip)
-              // trunc() prevents fractional pad offsets on unusual aspect ratios (fix #5)
-              const normalizeScale = `scale=${normWidth}:${normHeight}:force_original_aspect_ratio=decrease,pad=${normWidth}:${normHeight}:trunc((ow-iw)/2):trunc((oh-ih)/2)`
-              const vf = userVf ? `${userVf},${normalizeScale}` : normalizeScale
-              execArgs.push('-vf', vf)
-              execArgs.push('-r', '30')                        // uniform frame rate
-              execArgs.push('-pix_fmt', 'yuv420p')             // uniform pixel format (fix: 10-bit / yuv422p inputs)
-              execArgs.push('-colorspace', 'bt709')            // stamp color space metadata (fix: missing tags)
-              execArgs.push('-color_trc', 'bt709')
-              execArgs.push('-color_primaries', 'bt709')
-              execArgs.push('-c:v', formatConfig.codec!)
-              execArgs.push(...formatConfig.args)
-              execArgs.push('-an', intermediateName)
-            }
-
-            console.log(`[export] ffmpeg args: ${execArgs.join(' ')}`)
-            await execAndCheck(ff, execArgs, `clip ${i + 1}/${totalClips} encode`)
-          } finally {
-            ff.off('progress', handler)
-            try { await ff.deleteFile(inputName) } catch { /* ignore */ }
-          }
-
-          intermediateFiles.push(intermediateName)
-        })
-
-        if (cancelledRef.current) return
-      }
-
-      // Process audio clips (skip for GIF)
-      let audioIntermediateName: string | null = null
-      if (audioClipIds.length > 0 && format !== 'gif') {
-        await enqueueFFmpegJob(async () => {
-          for (let i = 0; i < audioClipIds.length; i++) {
-            const clip = clips[audioClipIds[i]]
-            const fileData = await fetchFile(clip.sourceFile)
-            const ext = clip.sourceFile.name.split('.').pop()?.toLowerCase() || 'mp3'
-            const inputName = `audio_input_${i}.${ext}`
-            const outputName = `audio_${i}.aac`
-            await ff.writeFile(inputName, fileData)
-            const trimStart = clip.trimStart
-            const duration = clip.endTime - clip.startTime
-            const audioClipSettings = clipSettings[audioClipIds[i]]
-            const audioSpeed = audioClipSettings?.speed ?? 1
-            const audioVolume = audioClipSettings?.volume ?? 1.0
-            const audioSourceDuration = duration * audioSpeed
-            const afFilter = buildAfFilter(audioSpeed, audioVolume)
-            const audioArgs: string[] = [
-              '-ss', String(trimStart), '-i', inputName,
-              '-t', String(audioSourceDuration),
-              '-c:a', 'aac', '-b:a', '128k', '-ar', '48000',
-            ]
-            if (afFilter) {
-              audioArgs.push('-af', afFilter)
-            }
-            audioArgs.push(outputName)
-            // -ar 48000: normalize sample rate so multi-clip audio concat -c copy never sees mismatched rates
-            await execAndCheck(ff, audioArgs, `audio ${i + 1} encode`)
-            try { await ff.deleteFile(inputName) } catch { /* ignore */ }
-          }
-          if (audioClipIds.length === 1) {
-            audioIntermediateName = 'audio_0.aac'
-          } else {
-            const concatList = audioClipIds.map((_, i) => `file 'audio_${i}.aac'`).join('\n')
-            await ff.writeFile('audio_concat.txt', concatList)
-            await execAndCheck(
-              ff,
-              ['-f', 'concat', '-safe', '0', '-i', 'audio_concat.txt', '-c', 'copy', 'audio_merged.aac'],
-              'audio concat',
-            )
-            audioIntermediateName = 'audio_merged.aac'
-            try { await ff.deleteFile('audio_concat.txt') } catch { /* ignore */ }
-            for (let i = 0; i < audioClipIds.length; i++) {
-              try { await ff.deleteFile(`audio_${i}.aac`) } catch { /* ignore */ }
-            }
-          }
-        })
-      }
-
-      if (cancelledRef.current) return
-
-      // Final pass: concat video intermediates and produce output file
-      const outputFilename = buildOutputFilename(format)
-
-      await enqueueFFmpegJob(async () => {
-        if (intermediateFiles.length === 1 && !audioIntermediateName && format !== 'gif') {
-          // Single clip, no audio, non-GIF — read directly
-          const data = await ff.readFile(intermediateFiles[0]) as Uint8Array<ArrayBuffer>
-          triggerDownload(data, outputFilename, formatConfig.mime)
-          try { await ff.deleteFile(intermediateFiles[0]) } catch { /* ignore */ }
-        } else if (format === 'gif' && intermediateFiles.length === 1) {
-          // Single-clip GIF — convert mp4 intermediate to GIF
-          await execAndCheck(ff, ['-i', intermediateFiles[0], '-loop', '0', outputFilename], 'gif convert')
-          try { await ff.deleteFile(intermediateFiles[0]) } catch { /* ignore */ }
-          const data = await ff.readFile(outputFilename) as Uint8Array<ArrayBuffer>
-          triggerDownload(data, outputFilename, formatConfig.mime)
-          try { await ff.deleteFile(outputFilename) } catch { /* ignore */ }
-        } else {
-          // Multiple clips or audio — concat video intermediates
-          const concatContent = intermediateFiles.map((f) => `file '${f}'`).join('\n')
-          await ff.writeFile('concat_list.txt', concatContent)
-          const concatOutput = audioIntermediateName ? `video_only_concat.${format === 'gif' ? 'mp4' : formatConfig.ext}` : outputFilename
-          await execAndCheck(
-            ff,
-            ['-f', 'concat', '-safe', '0', '-i', 'concat_list.txt', '-c', 'copy', concatOutput],
-            'video concat',
-          )
-          try { await ff.deleteFile('concat_list.txt') } catch { /* ignore */ }
-          for (const f of intermediateFiles) {
-            try { await ff.deleteFile(f) } catch { /* ignore */ }
-          }
-
-          if (format === 'gif') {
-            // Convert concatenated mp4 to GIF
-            await execAndCheck(ff, ['-i', concatOutput, '-loop', '0', outputFilename], 'gif convert')
-            try { await ff.deleteFile(concatOutput) } catch { /* ignore */ }
-          } else if (audioIntermediateName) {
-            // Mux video + audio
-            await execAndCheck(
-              ff,
-              ['-i', concatOutput, '-i', audioIntermediateName, '-c:v', 'copy', '-c:a', 'copy', outputFilename],
-              'audio/video mux',
-            )
-            try { await ff.deleteFile(concatOutput) } catch { /* ignore */ }
-            try { await ff.deleteFile(audioIntermediateName) } catch { /* ignore */ }
-          }
-
-          const data = await ff.readFile(outputFilename) as Uint8Array<ArrayBuffer>
-          triggerDownload(data, outputFilename, formatConfig.mime)
-          try { await ff.deleteFile(outputFilename) } catch { /* ignore */ }
-        }
-      })
-
-      useStore.getState().setExportProgress(100)
-      useStore.getState().setExportStatus('done')
-
+      const data = await enqueueFFmpegJob(async () => render(await getFFmpeg(), format, isCancelled))
+      if (isCancelled()) return
+      triggerDownload(data, buildOutputFilename(format), FORMAT_MAP[format].mime)
+      setExportProgress(100)
+      setExportStatus('done')
     } catch (err) {
-      if (!cancelledRef.current) {
-        console.error('Export failed:', err)
-        useStore.getState().setExportStatus('error')
-      }
+      if (isCancelled()) return
+      console.error('Export failed:', err)
+      // After a crash the engine stays broken: the next try starts a fresh one
+      terminateFFmpeg()
+      setExportStatus('error')
     }
   }
 
   function cancelExport() {
-    cancelledRef.current = true
-    getFFmpeg().then((ff) => {
-      ff.terminate()
-      resetFFmpegInstance()
-    }).catch(() => { /* ignore if ffmpeg not yet loaded */ })
+    runRef.current++
+    terminateFFmpeg()
     useStore.getState().setExportStatus('idle')
     useStore.getState().setExportProgress(0)
   }
